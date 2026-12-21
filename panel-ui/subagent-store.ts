@@ -66,11 +66,12 @@ export function startSubagent(
   core: string | null,
   task: string,
   teamId: string | null = null,
+  subagentId: string | null = null,
 ): void {
   nextSeq += 1;
   const now = Date.now();
   push({
-    id: `subagent-${nextSeq}`,
+    id: subagentId ?? `subagent-${nextSeq}`,
     sequence: null,
     sessionId,
     core,
@@ -94,40 +95,50 @@ export function startSubagent(
   });
 }
 
-/** 子代理结束：把**最近一条**匹配的 running 任务收尾。 */
+/** 子代理结束：优先按 `subagent_id` 精确配对，缺 id 时退回"最近一条"running。 */
 export function completeSubagent(
   sessionId: string,
   core: string | null,
   success: boolean,
   teamId: string | null = null,
+  subagentId: string | null = null,
 ): void {
   const list = [...tasks.value];
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    const task = list[i]!;
-    if (
-      task.sessionId === sessionId &&
-      (task.core ?? null) === core &&
-      // team 有值时精确匹配：同一 core 内多个人格都可能有同名会话，只按 core
-      // 匹配会把 A 人格的任务收尾成 B 人格的。
-      (teamId == null || (task.teamId ?? null) === teamId) &&
-      task.kind === 'subagent' &&
-      task.status === 'running'
-    ) {
-      const completedAtMs = Date.now();
-      list[i] = {
-        ...task,
-        status: success ? 'completed' : 'failed',
-        completedAtMs,
-        branches: task.branches.map((branch) =>
-          branch.branchId === 'subagent'
-            ? { ...branch, status: success ? 'succeeded' : 'failed', completedAtMs }
-            : branch,
-        ),
-      };
-      tasks.value = list;
-      return;
+  const matches = (task: OrchActivity): boolean =>
+    task.sessionId === sessionId &&
+    (task.core ?? null) === core &&
+    // team 有值时精确匹配：同一 core 内多个人格都可能有同名会话，只按 core
+    // 匹配会把 A 人格的任务收尾成 B 人格的。
+    (teamId == null || (task.teamId ?? null) === teamId) &&
+    task.kind === 'subagent' &&
+    task.status === 'running';
+  let index = -1;
+  if (subagentId) {
+    index = list.findIndex((task) => task.id === subagentId && matches(task));
+  }
+  if (index < 0) {
+    // 旧 Core 没有 subagent_id：仍按"最近一条"兜底。
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (matches(list[i]!)) {
+        index = i;
+        break;
+      }
     }
   }
+  if (index < 0) return;
+  const task = list[index]!;
+  const completedAtMs = Date.now();
+  list[index] = {
+    ...task,
+    status: success ? 'completed' : 'failed',
+    completedAtMs,
+    branches: task.branches.map((branch) =>
+      branch.branchId === 'subagent'
+        ? { ...branch, status: success ? 'succeeded' : 'failed', completedAtMs }
+        : branch,
+    ),
+  };
+  tasks.value = list;
 }
 
 /** 用户取消该会话的工作：把 running 任务与分支标成 cancelled。 */
@@ -207,14 +218,32 @@ export function delegationAllowed(
 export function consumeEvent(event: unknown): boolean {
   const frame = event as Record<string, unknown>;
   const started = frame.SubagentStarted as
-    | { session_id: string; task: string; team_id?: string | null; core?: string | null }
+    | {
+        session_id: string;
+        subagent_id?: string | null;
+        task: string;
+        team_id?: string | null;
+        core?: string | null;
+      }
     | undefined;
   if (started) {
-    startSubagent(started.session_id, started.core ?? null, started.task, started.team_id ?? null);
+    startSubagent(
+      started.session_id,
+      started.core ?? null,
+      started.task,
+      started.team_id ?? null,
+      started.subagent_id ?? null,
+    );
     return true;
   }
   const completed = frame.SubagentCompleted as
-    | { session_id: string; success: boolean; team_id?: string | null; core?: string | null }
+    | {
+        session_id: string;
+        subagent_id?: string | null;
+        success: boolean;
+        team_id?: string | null;
+        core?: string | null;
+      }
     | undefined;
   if (completed) {
     completeSubagent(
@@ -222,6 +251,7 @@ export function consumeEvent(event: unknown): boolean {
       completed.core ?? null,
       completed.success,
       completed.team_id ?? null,
+      completed.subagent_id ?? null,
     );
     return true;
   }

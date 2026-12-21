@@ -42,6 +42,17 @@ describe('子代理任务投影', () => {
     expect(tasks.value[0]!.status).toBe('failed');
   });
 
+  it('带 subagent_id 的完成事件精确配对（并行任务不串）', () => {
+    startSubagent('s1', null, 'a', null, 'id-a');
+    startSubagent('s1', null, 'b', null, 'id-b');
+    completeSubagent('s1', null, true, null, 'id-a');
+    expect(tasks.value[0]!.id).toBe('id-a');
+    expect(tasks.value[0]!.status).toBe('completed');
+    expect(tasks.value[1]!.status).toBe('running');
+    completeSubagent('s1', null, false, null, 'id-b');
+    expect(tasks.value[1]!.status).toBe('failed');
+  });
+
   it('跨 core 的完成事件不收尾他 core 的任务', () => {
     startSubagent('s1', 'core-a', 'a');
     completeSubagent('s1', 'core-b', true);
