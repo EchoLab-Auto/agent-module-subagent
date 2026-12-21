@@ -115,6 +115,13 @@ pub(crate) const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::
 /// `spawn_subagent` 编排工具名（唯一事实来源）。
 pub const SPAWN_SUBAGENT_TOOL: &str = "spawn_subagent";
 
+/// 同时运行的子任务上限。
+///
+/// 每个运行中的子任务 = 一个独立的后台 LLM 循环（会持续发请求 / 调工具）。
+/// 没有上限时模型可以在同一轮连发十几次委派把上游打满；这里收在受理口，
+/// 超限直接以工具错误返回给模型（模型据此等待已有任务回报再派）。
+pub const MAX_CONCURRENT_SUBAGENTS: usize = 8;
+
 /// `<subagent_event>` hook 包装（与 `<qq_message_hook>`/`<timer_event>` 同族）。
 pub fn wrap_subagent_event(payload: &Value) -> String {
     format!(
@@ -169,6 +176,9 @@ impl SubagentStatus {
 struct SubagentEntry {
     info: SubagentInfo,
     cancel: tokio_util::sync::CancellationToken,
+    /// 终态时刻（毫秒）；`None` = 仍在运行。清扫 TTL 从这一刻起算，
+    /// `started_at_ms` 只用于排序——运行越久的任务不应该一完成就被清掉。
+    completed_at_ms: Option<i64>,
 }
 
 /// 子任务注册表：每个 persona 一份（组合根装配）。
@@ -187,19 +197,52 @@ impl SubagentStore {
     }
 
     pub fn register(&self, info: SubagentInfo, cancel: tokio_util::sync::CancellationToken) {
-        self.entries
-            .insert(info.id.clone(), SubagentEntry { info, cancel });
+        self.entries.insert(
+            info.id.clone(),
+            SubagentEntry {
+                info,
+                cancel,
+                completed_at_ms: None,
+            },
+        );
     }
 
     /// 标记终态并取消其令牌（幂等）；返回是否存在该条目。
+    ///
+    /// 已是终态的条目保持原状态（重复的 finish / 远端取消不覆盖已完成结果）。
     pub fn finish(&self, id: &str, status: SubagentStatus) -> bool {
-        if let Some(mut entry) = self.entries.get_mut(id) {
-            entry.info.status = status;
-            entry.cancel.cancel();
-            true
-        } else {
-            false
+        match self.entries.get_mut(id) {
+            Some(mut entry) => {
+                if entry.info.status == SubagentStatus::Running {
+                    entry.info.status = status;
+                    entry.completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                }
+                entry.cancel.cancel();
+                true
+            }
+            None => false,
         }
+    }
+
+    /// 仅在仍为 Running 时标记终态；返回是否本次完成了状态迁移。
+    pub fn finish_if_running(&self, id: &str, status: SubagentStatus) -> bool {
+        match self.entries.get_mut(id) {
+            Some(mut entry) if entry.info.status == SubagentStatus::Running => {
+                entry.info.status = status;
+                entry.completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                entry.cancel.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 当前运行中的子任务数（并发上限判据）。
+    pub fn running_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.info.status == SubagentStatus::Running)
+            .count()
     }
 
     /// 条目的取消令牌（执行体监听它：逐项 finish / cancel_all 都经它传导）。
@@ -239,8 +282,11 @@ impl SubagentStore {
                     _ = interval.tick() => {
                         let now = chrono::Utc::now().timestamp_millis();
                         store.entries.retain(|_, entry| {
-                            entry.info.status == SubagentStatus::Running
-                                || now - entry.info.started_at_ms < COMPLETED_TTL.as_millis() as i64
+                            if entry.info.status == SubagentStatus::Running {
+                                return true;
+                            }
+                            let ended_at = entry.completed_at_ms.unwrap_or(entry.info.started_at_ms);
+                            now - ended_at < COMPLETED_TTL.as_millis() as i64
                         });
                     }
                     _ = cancel.cancelled() => break,
@@ -322,6 +368,8 @@ pub struct SpawnRequest {
     pub parent_cancel: Option<Arc<dyn echo_defs::tool::Cancellation>>,
     /// 主 turn 的分支 id（子任务事件归属渲染用）。
     pub parent_branch_id: String,
+    /// 发起委派的 persona id（子任务工具调用上下文用；`None` = 无归属）。
+    pub team_id: Option<String>,
     /// 目标联邦节点（federation Phase 3；None = 本机）。
     pub node: Option<String>,
     /// 子代理使用的 API profile 名（供应商池；None = 继承本 agent 的模型）。
@@ -348,7 +396,7 @@ impl Tool for SpawnSubagentTool {
     /// **无上下文**调用（面板调试 / 直接经注册表执行）：会话与分支用占位值，
     /// 且不传播取消——子任务完成 hook 回灌到 `local:subagent::direct`。
     async fn execute(&self, arguments: Value) -> Result<String, ToolError> {
-        self.spawn(&arguments, "local:subagent::direct", None, "subagent")
+        self.spawn(&arguments, "local:subagent::direct", None, "subagent", None)
             .map_err(ToolError::InvalidArguments)
     }
 
@@ -362,9 +410,15 @@ impl Tool for SpawnSubagentTool {
         cx: &echo_defs::tool::ToolContext,
         arguments: Value,
     ) -> Result<ToolResult, ToolError> {
-        self.spawn(&arguments, &cx.session_id, cx.cancel.clone(), &cx.branch_id)
-            .map(ToolResult::text)
-            .map_err(ToolError::InvalidArguments)
+        self.spawn(
+            &arguments,
+            &cx.session_id,
+            cx.cancel.clone(),
+            &cx.branch_id,
+            cx.team_id.clone(),
+        )
+        .map(ToolResult::text)
+        .map_err(ToolError::InvalidArguments)
     }
 }
 
@@ -435,6 +489,7 @@ impl SpawnSubagentTool {
         session_id: &str,
         parent_cancel: Option<Arc<dyn echo_defs::tool::Cancellation>>,
         parent_branch_id: &str,
+        team_id: Option<String>,
     ) -> Result<String, String> {
         let task = arguments
             .get("task")
@@ -457,6 +512,12 @@ impl SpawnSubagentTool {
                 requested_secs.clamp(MIN_SUBAGENT_TIMEOUT_SECS, MAX_SUBAGENT_TIMEOUT_SECS),
             )
         });
+        if self.store.running_count() >= MAX_CONCURRENT_SUBAGENTS {
+            return Err(format!(
+                "spawn_subagent: 同时运行的子任务已达上限（{}）。请等待已有子任务回报后再委派，或把任务合并为一个子任务。",
+                MAX_CONCURRENT_SUBAGENTS
+            ));
+        }
         let task_id = uuid::Uuid::new_v4().to_string();
         // 注册表条目的令牌**独立**（`cancel_all` / 逐项 `finish` 只取消它）：
         // 父取消不再"生一个 child_token"（那需要具体令牌类型），而是在执行体
@@ -484,6 +545,13 @@ impl SpawnSubagentTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        // P3-3 聚合登记：**先登记再启动执行体**。执行体是异步任务，若远端
+        // 立刻拒绝（profile 不存在 / peer 无代理工具），终态回调会先于这里
+        // 的登记到达聚合器——查不到 call_id 就永远不闭合该分组。
+        // 经 sink 交给宿主——本模块不认识联邦实现。
+        if let (Some(ref peer), Some(sink)) = (&node, &self.remote_sink) {
+            sink.register_remote_delegation(session_id, parent_branch_id, &task_id, peer, &task);
+        }
         (self.spawn)(SpawnRequest {
             task_id: task_id.clone(),
             session_id: session_id.to_string(),
@@ -491,14 +559,10 @@ impl SpawnSubagentTool {
             timeout,
             parent_cancel,
             parent_branch_id: parent_branch_id.to_string(),
+            team_id,
             node: node.clone(),
             profile: profile.clone(),
         });
-        // P3-3 聚合登记：远程委派进父 turn 分组（全部终态后宿主产出聚合
-        // 摘要投递父会话）。经 sink 交给宿主——本模块不认识联邦实现。
-        if let (Some(ref peer), Some(sink)) = (&node, &self.remote_sink) {
-            sink.register_remote_delegation(session_id, parent_branch_id, &task_id, peer, &task);
-        }
         let target = node
             .as_deref()
             .map(|n| format!("（远程节点 {n}）"))
@@ -520,12 +584,16 @@ impl SpawnSubagentTool {
 /// 与主循环的差异：
 /// - 系统提示词 = base + subagent 边界说明 + 任务；历史为空；
 /// - 工具 = 注册表定义**剥离 `spawn_subagent`**（单层委派：子 agent
-///   不能再派子 agent，因此不存在递归）；
+///   不能再派子 agent，因此不存在递归）；同时执行前再做一道拒绝，防
+///   模型绕过工具清单直接按名字调用；
+/// - 工具调用走与主循环相同的调用上下文（会话 / 人格 / 取消信号）、
+///   参数预检、超时守卫与多模态回传（`Tool::execute_in`）；
 /// - 不发 AgentThinking/LlmRequest 等会话级事件（子任务的观测走
 ///   `SubagentStarted/SubagentCompleted`），只记录推理回调给主分支。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subagent_turn(
     provider: Arc<dyn LlmProvider>,
+    model: String,
     tools: Vec<echo_defs::tool::ToolDefinition>,
     registry: Arc<ToolRegistry>,
     base_prompt: String,
@@ -533,6 +601,8 @@ pub async fn run_subagent_turn(
     cancel: tokio_util::sync::CancellationToken,
     max_iterations: usize,
     max_tokens: Option<u32>,
+    tool_timeout: std::time::Duration,
+    tool_context: echo_defs::tool::ToolContext,
     // federation Phase 3：远程目标节点（peer 名）；Some 时工具调用名
     // 在执行前还原为注册名 `<peer>__<tool>`（见 `remote_tool_name`）。
     remote_peer: Option<&str>,
@@ -555,9 +625,8 @@ pub async fn run_subagent_turn(
         if cancel.is_cancelled() {
             return Err(anyhow::anyhow!(TURN_CANCELLED));
         }
-        let model = provider.default_model().to_string();
         let request = ChatRequest {
-            model,
+            model: model.clone(),
             messages: messages.clone(),
             tools: Some(tools.clone()),
             temperature: None,
@@ -601,32 +670,50 @@ pub async fn run_subagent_turn(
             tool_call_id: None,
             images: vec![],
         });
+        let prefix = remote_peer.map(remote_tool_prefix);
         for call in &response.tool_calls {
             if cancel.is_cancelled() {
                 return Err(anyhow::anyhow!(TURN_CANCELLED));
             }
-            let args: Value =
-                serde_json::from_str(&call.arguments).unwrap_or(Value::Object(Default::default()));
-            // federation Phase 3：远程子任务（remote_peer 指定）的工具名
-            // 还原为注册名 `<peer>__<tool>`——模型看到的是剥前缀的远程
-            // 语境名称（2026-10 起分隔符为双下划线，与注册端同源）。
-            let tool_name = match remote_peer {
-                Some(peer) => {
-                    let prefix = remote_tool_prefix(peer);
-                    if call.name.starts_with(&prefix) {
-                        call.name.clone()
-                    } else {
-                        remote_tool_name(peer, &call.name)
+            // 单层委派：子任务内拒绝 spawn_subagent（工具清单已剥离它，
+            // 这里防的是模型绕过清单按名字调用 / 远程前缀变体）。
+            if is_nested_delegation(&call.name, remote_peer) {
+                messages.push(ChatMessage::tool(
+                    format!(
+                        "error: 子代理不能再委派子代理（单层委派：{SPAWN_SUBAGENT_TOOL} 在子任务内不可用）"
+                    ),
+                    &call.id,
+                ));
+            } else {
+                // federation Phase 3：远程子任务（remote_peer 指定）的工具名
+                // 还原为注册名 `<peer>__<tool>`——模型看到的是剥前缀的远程
+                // 语境名称（2026-10 起分隔符为双下划线，与注册端同源）。
+                let tool_name = match (&prefix, remote_peer) {
+                    (Some(prefix), Some(peer)) => {
+                        if call.name.starts_with(prefix) {
+                            call.name.clone()
+                        } else {
+                            remote_tool_name(peer, &call.name)
+                        }
                     }
+                    _ => call.name.clone(),
+                };
+                match execute_subagent_tool(
+                    &registry,
+                    &tool_name,
+                    &call.arguments,
+                    &tool_context,
+                    tool_timeout,
+                    &cancel,
+                )
+                .await
+                {
+                    ToolExecOutcome::Done { text, images } => {
+                        messages.push(ChatMessage::tool_with_images(text, &call.id, images));
+                    }
+                    ToolExecOutcome::Cancelled => return Err(anyhow::anyhow!(TURN_CANCELLED)),
                 }
-                None => call.name.clone(),
-            };
-            let result = registry.execute_rich(&tool_name, args).await;
-            let text = match result {
-                Ok(r) => echo_defs::media::compact_embedded_media(&r.text, &r.images),
-                Err(e) => format!("error: {e}"),
-            };
-            messages.push(ChatMessage::tool(text, &call.id));
+            }
             // 一次工具往返 = 一次推进（长跑工具期间看门狗不会误判：它在
             // 完工后打点，而工具自身上限 300s 远小于 30 分钟的空闲阈值）。
             if let Some(tick) = progress.as_ref() {
@@ -638,6 +725,100 @@ pub async fn run_subagent_turn(
         "subagent reached max tool iterations ({}) without a final reply",
         max_iterations
     ))
+}
+
+/// 子任务内的调用是否在试图再次委派（单层委派护栏）。
+///
+/// 工具清单已剥离 `spawn_subagent`，但注册表里它仍在、远程语境下名字还可能
+/// 带 `<peer>__` 前缀——两处都要拦。
+fn is_nested_delegation(call_name: &str, remote_peer: Option<&str>) -> bool {
+    let bare = match remote_peer {
+        Some(peer) => call_name
+            .strip_prefix(&remote_tool_prefix(peer))
+            .unwrap_or(call_name),
+        None => call_name,
+    };
+    bare == SPAWN_SUBAGENT_TOOL
+}
+
+/// 子任务内一次工具调用的结果（取消要中止整个子任务，与失败文本区分开）。
+enum ToolExecOutcome {
+    Done { text: String, images: Vec<String> },
+    Cancelled,
+}
+
+/// 子任务内执行一次工具调用：与主循环同口径的参数解析 / 预检 / 超时守卫 /
+/// 调用上下文（`Tool::execute_in`）/ 多模态结果。
+///
+/// 此前直接调 `registry.execute_rich`：不带 ToolContext（shell 退化成管理
+/// 路径、checklist 落到 `__global`、workspace/外部模块拿不到会话与人格）、
+/// 无参数预检（非法 JSON 静默当 `{}`）、无工具超时、图片被丢弃。
+async fn execute_subagent_tool(
+    registry: &ToolRegistry,
+    tool_name: &str,
+    raw_arguments: &str,
+    tool_context: &echo_defs::tool::ToolContext,
+    tool_timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolExecOutcome {
+    // 空参数 = 无参工具（与主循环同口径：按空对象处理，报"缺必需参数"
+    // 而不是"JSON 语法错误"）。
+    let raw = raw_arguments.trim();
+    let parsed_source = if raw.is_empty() { "{}" } else { raw_arguments };
+    let args = match serde_json::from_str::<Value>(parsed_source) {
+        Ok(args) => args,
+        Err(error) => {
+            return ToolExecOutcome::Done {
+                text: format!(
+                    "error: 工具参数不是合法 JSON（{error}）。你发送的原始参数: {}。请修正为合法 JSON 后重新调用 {tool_name}。",
+                    truncate(raw_arguments, 200)
+                ),
+                images: Vec::new(),
+            };
+        }
+    };
+    if let Some(schema) = registry.parameters(tool_name).await {
+        if let Some(message) =
+            echo_defs::execute::invalid_tool_arguments(tool_name, raw_arguments, &args, &schema)
+        {
+            return ToolExecOutcome::Done {
+                text: format!("error: {message}"),
+                images: Vec::new(),
+            };
+        }
+    }
+    // 超时口径与宿主 `tool_guard_timeout` 同构：配置 base 与工具自报
+    // `timeout_hint + 15s` 取大，封顶 600s。
+    let hinted = registry
+        .timeout_hint(tool_name, &args)
+        .await
+        .map(|hint| hint + std::time::Duration::from_secs(15));
+    let guard = hinted
+        .map(|hint| tool_timeout.max(hint.min(std::time::Duration::from_secs(600))))
+        .unwrap_or(tool_timeout);
+    tokio::select! {
+        result = tokio::time::timeout(
+            guard,
+            registry.execute_rich_in(tool_context, tool_name, args),
+        ) => match result {
+            Ok(Ok(rich)) => ToolExecOutcome::Done {
+                text: echo_defs::media::compact_embedded_media(&rich.text, &rich.images),
+                images: rich.images,
+            },
+            Ok(Err(error)) => ToolExecOutcome::Done {
+                text: format!("error: {error}"),
+                images: Vec::new(),
+            },
+            Err(_) => ToolExecOutcome::Done {
+                text: format!(
+                    "error: 工具 '{tool_name}' 超过 {} 秒超时已中止；可以换更短的命令重试，或基于已知信息继续。",
+                    guard.as_secs()
+                ),
+                images: Vec::new(),
+            },
+        },
+        _ = cancel.cancelled() => ToolExecOutcome::Cancelled,
+    }
 }
 
 /// 截断子任务结论（超限标注，主上下文预算保护）。
@@ -666,7 +847,7 @@ mod tests {
             }),
         );
         // 无 node：Some(None)（被调用过、node 为 None）
-        tool.spawn(&serde_json::json!({"task": "t"}), "s", None, "b")
+        tool.spawn(&serde_json::json!({"task": "t"}), "s", None, "b", None)
             .unwrap();
         assert_eq!(captured.lock().unwrap().clone(), Some(None));
         // 有 node：透传
@@ -675,6 +856,7 @@ mod tests {
             "s",
             None,
             "b",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -695,7 +877,7 @@ mod tests {
             }),
         );
         // 无 profile：Some(None)（被调用过、profile 为 None）
-        tool.spawn(&serde_json::json!({"task": "t"}), "s", None, "b")
+        tool.spawn(&serde_json::json!({"task": "t"}), "s", None, "b", None)
             .unwrap();
         assert_eq!(captured.lock().unwrap().clone(), Some(None));
         // 有 profile：trim 后透传
@@ -704,6 +886,7 @@ mod tests {
             "s",
             None,
             "b",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -716,6 +899,7 @@ mod tests {
             "s",
             None,
             "b",
+            None,
         )
         .unwrap();
         assert_eq!(captured.lock().unwrap().clone().flatten(), None);
@@ -743,6 +927,7 @@ mod tests {
                 "local:tui::one",
                 None,
                 "branch-1",
+                None,
             )
             .expect("spawn ok");
         assert!(receipt.contains("子任务已受理"), "{receipt}");
@@ -757,7 +942,7 @@ mod tests {
     fn spawn_rejects_empty_task_with_corrective_message() {
         let (tool, store) = tool(Arc::new(|_| {}));
         let error = tool
-            .spawn(&json!({"task": "  "}), "local:tui::one", None, "b")
+            .spawn(&json!({"task": "  "}), "local:tui::one", None, "b", None)
             .unwrap_err();
         assert!(error.contains("task"), "{error}");
         assert!(error.contains("自含"), "{error}");
@@ -828,8 +1013,8 @@ mod tests {
         let (tool, _) = tool(Arc::new(move |req| {
             timeouts2.lock().unwrap().push(req.timeout)
         }));
-        tool.spawn(&json!({"task": "a"}), "s", None, "b").unwrap();
-        tool.spawn(&json!({"task": "b", "timeout_secs": 1}), "s", None, "b")
+        tool.spawn(&json!({"task": "a"}), "s", None, "b", None).unwrap();
+        tool.spawn(&json!({"task": "b", "timeout_secs": 1}), "s", None, "b", None)
             .unwrap();
         let got = timeouts.lock().unwrap().clone();
         assert_eq!(got[0], Some(std::time::Duration::from_secs(600)), "default");
@@ -857,7 +1042,7 @@ mod tests {
             json!({"task": "huge", "timeout_secs": 999_999}),
             json!({"task": "half-hour", "timeout_secs": 1800}),
         ] {
-            tool.spawn(&args, "s", None, "b").unwrap();
+            tool.spawn(&args, "s", None, "b", None).unwrap();
         }
         let got = timeouts.lock().unwrap().clone();
         assert_eq!(got[0], None, "0 = 不设上限");
@@ -883,9 +1068,9 @@ mod tests {
         }));
         // 宿主注入 0（配置 subagent_timeout_secs = 0 → 全部不限制）
         let tool = tool.with_default_timeout_secs(0);
-        tool.spawn(&json!({"task": "a"}), "s", None, "b").unwrap();
+        tool.spawn(&json!({"task": "a"}), "s", None, "b", None).unwrap();
         // 显式值仍然压过默认
-        tool.spawn(&json!({"task": "b", "timeout_secs": 120}), "s", None, "b")
+        tool.spawn(&json!({"task": "b", "timeout_secs": 120}), "s", None, "b", None)
             .unwrap();
         let got = timeouts.lock().unwrap().clone();
         assert_eq!(got[0], None, "注入 0 后未指定 = 不限制");
@@ -973,6 +1158,7 @@ mod tests {
             "sess-1",
             None,
             "turn-7",
+            None,
         )
         .unwrap();
         let calls = sink.calls();
@@ -992,7 +1178,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let tool = SpawnSubagentTool::new(SubagentStore::new(), Arc::new(|_| {}))
             .with_remote_sink(sink.clone());
-        tool.spawn(&json!({"task": "本机任务"}), "sess-1", None, "turn-7")
+        tool.spawn(&json!({"task": "本机任务"}), "sess-1", None, "turn-7", None)
             .unwrap();
         assert!(sink.calls().is_empty(), "本机委派不进远程聚合分组");
     }
@@ -1008,6 +1194,7 @@ mod tests {
                 "s",
                 None,
                 "b",
+                None,
             )
             .expect("absence of a sink must not fail the spawn");
         assert!(receipt.contains("peer-x"), "{receipt}");
@@ -1034,6 +1221,194 @@ mod tests {
         assert!(hook.contains("<subagent_event>"));
         assert!(hook.contains("</subagent_event>"));
         assert!(hook.contains("\"success\": true"));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    type RecordedContext = (String, String, Option<String>);
+
+    struct ContextProbe {
+        seen: Arc<Mutex<Option<RecordedContext>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ContextProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn description(&self) -> &str {
+            "records the execution context"
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": { "x": { "type": "string" } },
+                "required": ["x"]
+            })
+        }
+        async fn execute(&self, _arguments: Value) -> Result<String, ToolError> {
+            Ok("no context".into())
+        }
+        async fn execute_in(
+            &self,
+            cx: &echo_defs::tool::ToolContext,
+            _arguments: Value,
+        ) -> Result<ToolResult, ToolError> {
+            *self.seen.lock().unwrap() = Some((
+                cx.session_id.clone(),
+                cx.branch_id.clone(),
+                cx.team_id.clone(),
+            ));
+            Ok(ToolResult::with_images(
+                "probe ok",
+                vec!["data:image/png;base64,AA==".into()],
+            ))
+        }
+    }
+
+    /// 子任务工具调用必须走 `Tool::execute_in`：上下文（会话/人格/分支）与
+    /// 图片回传不能被丢掉；非法参数要在执行前被预检拒绝。
+    #[tokio::test]
+    async fn subagent_tool_gets_context_images_and_preflight() {
+        let seen = Arc::new(Mutex::new(None));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_shared(Arc::new(ContextProbe { seen: seen.clone() }));
+        let cx = echo_defs::tool::ToolContext {
+            session_id: "sess-1".into(),
+            branch_id: "branch-9".into(),
+            team_id: Some("team-x".into()),
+            peer: None,
+            cancel: None,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let five_secs = std::time::Duration::from_secs(5);
+
+        let outcome =
+            execute_subagent_tool(&registry, "probe", r#"{"x":"1"}"#, &cx, five_secs, &cancel)
+                .await;
+        match outcome {
+            ToolExecOutcome::Done { text, images } => {
+                assert_eq!(text, "probe ok");
+                assert_eq!(images.len(), 1, "工具返回的图片必须随 tool 消息回传");
+            }
+            ToolExecOutcome::Cancelled => panic!("不该被取消"),
+        }
+        let got = seen.lock().unwrap().clone().expect("execute_in 应被调用");
+        assert_eq!(got.0, "sess-1");
+        assert_eq!(got.1, "branch-9");
+        assert_eq!(got.2.as_deref(), Some("team-x"));
+
+        let outcome = execute_subagent_tool(&registry, "probe", r#"{}"#, &cx, five_secs, &cancel).await;
+        match outcome {
+            ToolExecOutcome::Done { text, images } => {
+                assert!(text.contains("缺少必需参数"), "{text}");
+                assert!(images.is_empty());
+            }
+            ToolExecOutcome::Cancelled => panic!("不该被取消"),
+        }
+
+        let outcome =
+            execute_subagent_tool(&registry, "probe", "{oops", &cx, five_secs, &cancel).await;
+        match outcome {
+            ToolExecOutcome::Done { text, .. } => assert!(text.contains("合法 JSON"), "{text}"),
+            ToolExecOutcome::Cancelled => panic!("不该被取消"),
+        }
+    }
+
+    #[test]
+    fn nested_delegation_is_blocked_with_or_without_remote_prefix() {
+        assert!(is_nested_delegation("spawn_subagent", None));
+        assert!(is_nested_delegation("gpu-a__spawn_subagent", Some("gpu-a")));
+        assert!(is_nested_delegation("spawn_subagent", Some("gpu-a")));
+        assert!(!is_nested_delegation("bash", Some("gpu-a")));
+    }
+
+    #[test]
+    fn terminal_status_is_not_overwritten_and_cancel_only_hits_running() {
+        let store = SubagentStore::new();
+        let info = |id: &str| SubagentInfo {
+            id: id.into(),
+            task: "t".into(),
+            session_id: "s".into(),
+            started_at_ms: 0,
+            status: SubagentStatus::Running,
+        };
+        store.register(info("a"), tokio_util::sync::CancellationToken::new());
+        store.register(info("b"), tokio_util::sync::CancellationToken::new());
+        assert_eq!(store.running_count(), 2);
+        assert!(store.finish("a", SubagentStatus::Completed));
+        assert!(store.finish("a", SubagentStatus::Failed));
+        let status_of = |id: &str| {
+            store
+                .snapshot()
+                .into_iter()
+                .find(|info| info.id == id)
+                .map(|info| info.status)
+        };
+        assert_eq!(status_of("a"), Some(SubagentStatus::Completed));
+        assert!(store.finish_if_running("b", SubagentStatus::Cancelled));
+        assert!(!store.finish_if_running("b", SubagentStatus::Failed));
+        assert_eq!(status_of("b"), Some(SubagentStatus::Cancelled));
+        assert_eq!(store.running_count(), 0);
+    }
+
+    #[test]
+    fn spawn_rejects_when_concurrency_cap_reached() {
+        let store = SubagentStore::new();
+        for index in 0..MAX_CONCURRENT_SUBAGENTS {
+            store.register(
+                SubagentInfo {
+                    id: format!("run-{index}"),
+                    task: "t".into(),
+                    session_id: "s".into(),
+                    started_at_ms: 0,
+                    status: SubagentStatus::Running,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            );
+        }
+        let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawned_for_closure = spawned.clone();
+        let tool = SpawnSubagentTool::new(
+            store,
+            Arc::new(move |_| {
+                spawned_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let error = tool
+            .spawn(&json!({"task": "t"}), "s", None, "b", None)
+            .unwrap_err();
+        assert!(error.contains("上限"), "{error}");
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn spawn_passes_team_id_to_request() {
+        let captured = Arc::new(Mutex::new(None));
+        let captured_for_closure = captured.clone();
+        let store = SubagentStore::new();
+        let tool = SpawnSubagentTool::new(
+            store,
+            Arc::new(move |request: SpawnRequest| {
+                *captured_for_closure.lock().unwrap() = Some(request.team_id);
+            }),
+        );
+        tool.spawn(
+            &json!({"task": "t"}),
+            "s",
+            None,
+            "b",
+            Some("alice".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            captured.lock().unwrap().clone().flatten().as_deref(),
+            Some("alice")
+        );
     }
 }
 

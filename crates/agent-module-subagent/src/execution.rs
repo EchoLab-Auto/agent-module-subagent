@@ -37,6 +37,43 @@ use serde_json::json;
 
 use crate::{wrap_subagent_event, SubagentStatus, SubagentStore, SPAWN_SUBAGENT_TOOL};
 
+/// 宿主解析出的循环 / 工具限制。
+pub struct LoopLimits {
+    pub max_iterations: usize,
+    pub max_tokens: Option<u32>,
+    /// 单次工具调用的基础超时（`[agent].tool_timeout_secs`，缺省 120s）。
+    pub tool_timeout: std::time::Duration,
+}
+
+/// `provider_for` 的返回 future（类型别名避免 clippy::type_complexity）。
+pub type ProviderForFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Arc<dyn LlmProvider>, String>> + Send + 'a>,
+>;
+
+/// 未指定 `profile` 时从宿主继承的 provider 与**请求模型**（必须成对）。
+///
+/// 只拿 `provider.default_model()` 会在会话级模型覆盖 / `active_model`
+/// 切换时打到错误模型：主循环用 `resolve_session_provider + session_model`，
+/// 子任务必须同一口径。
+pub struct InheritedModel {
+    pub provider: Arc<dyn LlmProvider>,
+    pub model: String,
+}
+
+/// 把 `CancellationToken` 包成定义层的取消能力（工具上下文用）。
+struct CancelAdapter(tokio_util::sync::CancellationToken);
+
+impl echo_defs::tool::Cancellation for CancelAdapter {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    fn when_cancelled(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.cancelled())
+    }
+}
+
 /// 宿主端口：执行体需要的九件事（每一项都是"只有宿主知道"）。
 pub trait SubagentExecutionHost: Send + Sync {
     /// 主会话的系统提示词（子任务继承它作为 base）。
@@ -49,21 +86,20 @@ pub trait SubagentExecutionHost: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ToolDefinition>> + Send + '_>>;
     /// 工具注册表（子任务直呼工具用）。
     fn tool_registry(&self) -> Arc<ToolRegistry>;
-    /// 继承的 provider（`profile` 未指定时用）。
-    fn inherit_provider(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn LlmProvider>> + Send + '_>>;
-    /// 按 `profile` 名解析 provider（fail-closed：解析失败即拒绝）。
-    fn provider_for<'a>(
+    /// 继承的 provider 与请求模型（`profile` 未指定时用；与主循环同口径，
+    /// 含会话级模型覆盖与 `active_model`）。
+    fn inherit_provider<'a>(
         &'a self,
-        profile: &'a str,
+        session_id: &'a str,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Arc<dyn LlmProvider>, String>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = InheritedModel> + Send + 'a>,
     >;
-    /// 循环参数（`max_tool_iterations` / `max_tokens`）。
+    /// 按 `profile` 名解析 provider（fail-closed：解析失败即拒绝）。
+    fn provider_for<'a>(&'a self, profile: &'a str) -> ProviderForFuture<'a>;
+    /// 循环参数（`max_tool_iterations` / `max_tokens` / 工具基础超时）。
     fn loop_limits(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Option<u32>)> + Send + '_>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LoopLimits> + Send + '_>>;
     /// 事件出口。
     fn emit(&self, event: echo_protocol::BackendEvent);
     /// 远程 subagent 观测（`node` 指定时通知对端；宿主把联邦出口接上）。
@@ -148,242 +184,391 @@ pub fn spawn_execution(
         node = request.node.as_deref().unwrap_or("local"),
         profile = request.profile.as_deref().unwrap_or("inherit"),
     );
+    let state = PanicState {
+        task_id: request.task_id.clone(),
+        session_id: request.session_id.clone(),
+        task: request.task.clone(),
+        parent_branch_id: request.parent_branch_id.clone(),
+        node: request.node.clone(),
+        profile: request.profile.clone(),
+    };
     tokio::spawn(
         async move {
-            let crate::SpawnRequest {
-                task_id,
-                session_id,
-                task,
-                timeout,
-                parent_cancel,
-                parent_branch_id,
-                node,
-                profile,
-            } = request;
-            let started = std::time::Instant::now();
-            // 起始日志与 span 同字段：卡死的子任务在日志里表现为"有 started
-            // 无 finished"，一眼可判。
-            tracing::info!(
-                task_id = %task_id,
-                session = %session_id,
-                parent_branch_id = %parent_branch_id,
-                node = ?node,
-                profile = ?profile,
-                "subagent started"
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // 内层 task 捕获 panic：子任务里任何 panic 都不能让 store 条目
+            // 停在 Running、也不能让父 agent 永远等不到 `SubagentEvent`。
+            let inner = tokio::spawn(
+                run_execution(host.clone(), store.clone(), request, started.clone())
+                    .instrument(tracing::Span::current()),
             );
-            // 监听**注册表条目的令牌**（`cancel_all` / 逐项 `finish` 都取消
-            // 它）；与 `parent_cancel` 是同一条传播链（登记时存的就是 parent
-            // 的 child_token），主 turn 取消同样经 parent 链传导到它。
-            let cancel = store
-                .cancel_token_of(&task_id)
-                .unwrap_or_default();
-            // （原 `SubagentStarted` 位置：挪到 provider 解析之后，见下方 line ~257）
-
-            // ── 上下文：提示词 + 工具视图（剥 spawn_subagent，单层委派）──
-            let base = host.base_prompt().await;
-            let mut tools = host.tool_definitions().await;
-            tools.retain(|definition| definition.name != SPAWN_SUBAGENT_TOOL);
-            let registry = host.tool_registry();
-
-            // `node` 指定时子任务工具视图指向远程节点——LLM 仍在本机推理，
-            // 工具定义替换为该 peer 的代理工具描述（`<peer>__<tool>` 已注册
-            // 进注册表，执行经 Invoke 路由）。语义（RFC §5）：远程 subagent
-            // 的任务文本不感知本机工作区，工具列表即"在远程能做什么"的完整
-            // 能力面。
-            if let Some(peer) = node.as_deref() {
-                let prefix = remote_tool_prefix(peer);
-                let remote_defs: Vec<ToolDefinition> = tools
-                    .iter()
-                    .filter(|definition| definition.name.starts_with(&prefix))
-                    .cloned()
-                    .map(|mut definition| {
-                        // 剥前缀：模型在远程语境下用本机工具名调用，执行端
-                        // （router 的执行端入口）按前缀还原。
-                        definition.name =
-                            definition.name.trim_start_matches(&prefix).to_string();
-                        definition
-                    })
-                    .collect();
-                if remote_defs.is_empty() {
-                    // fail-closed（2026-10 审查修复）：peer 离线 / 错名时
-                    // **不**静默回本机执行（错机操作风险）——立即以 Failed
-                    // 终态回报并销账（聚合组同步闭合）。
-                    reject(
+            match inner.await {
+                Ok(()) => {}
+                Err(error) if error.is_panic() => {
+                    let payload = error.into_panic();
+                    let reason = if let Some(text) = payload.downcast_ref::<&str>() {
+                        (*text).to_string()
+                    } else if let Some(text) = payload.downcast_ref::<String>() {
+                        text.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    };
+                    tracing::error!(
+                        task_id = %state.task_id,
+                        error = %reason,
+                        "subagent task panicked"
+                    );
+                    report_panic(
                         &host,
                         &store,
-                        Reject {
-                            task_id: &task_id,
-                            session_id: &session_id,
-                            task: &task,
-                            parent_branch_id: &parent_branch_id,
-                            node: Some(peer),
-                            reason: format!(
-                                "远程节点「{peer}」无可用代理工具（peer 离线、名称错误或联邦链路未建立）"
-                            ),
-                        },
+                        &state,
+                        started.load(std::sync::atomic::Ordering::Relaxed),
+                        &reason,
                     )
                     .await;
-                    return;
                 }
-                tools = remote_defs;
-            }
-
-            // ── 模型：`profile` 指定时按名解析（fail-closed，不回退主模型）；
-            // 未指定 = 继承本 agent 的 provider（原有语义）。──
-            let provider = match profile.as_deref() {
-                Some(name) => match host.provider_for(name).await {
-                    Ok(provider) => provider,
-                    Err(reason) => {
-                        reject(
-                            &host,
-                            &store,
-                            Reject {
-                                task_id: &task_id,
-                                session_id: &session_id,
-                                task: &task,
-                                parent_branch_id: &parent_branch_id,
-                                node: node.as_deref(),
-                                reason,
-                            },
-                        )
-                        .await;
-                        return;
-                    }
-                },
-                None => host.inherit_provider().await,
-            };
-            // SubagentStarted 刻意挪到 provider 解析之后：panel 详情头要显示
-            // 「运行 API · 模型」，而模型名只有解析完成才知道。profile 解析失败
-            // 走 reject 路径，不会到这里——panel 看到的运行中条目必然是已受理的。
-            let resolved_model = provider.default_model().to_string();
-            host.emit(echo_protocol::BackendEvent::SubagentStarted {
-                session_id: session_id.clone(),
-                task: task.clone(),
-                profile: profile.clone(),
-                model: Some(resolved_model.clone()),
-            });
-            let (max_iterations, max_tokens) = host.loop_limits().await;
-
-            // 联邦对端观测：远程子任务受理时通知对端（SubagentSpawn），
-            // 对端 Panel 后台任务列表据此可见、可强制取消。
-            if let Some(peer) = node.as_deref() {
-                host.notify_remote(
-                    peer,
-                    &task_id,
-                    &task,
-                    timeout.map(|d| d.as_secs()),
-                    SubagentStatus::Running,
-                    None,
-                );
-            }
-
-            // 推进计数：LLM 每返回一轮、每个工具调用完成各 +1（见
-            // `run_subagent_turn` 的 progress 回调与 `SUBAGENT_IDLE_TIMEOUT_SECS`）。
-            let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let progress_for_turn: crate::ProgressFn = {
-                let counter = progress.clone();
-                std::sync::Arc::new(move || {
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                })
-            };
-            let run = crate::run_subagent_turn(
-                provider,
-                tools,
-                registry,
-                base,
-                task.clone(),
-                cancel.clone(),
-                max_iterations,
-                max_tokens,
-                node.as_deref(),
-                Some(progress_for_turn),
-            );
-            // 看门狗：连续 `SUBAGENT_IDLE_TIMEOUT_SECS` 无推进即中止。**总是**挂着
-            // ——不设墙钟上限时它是唯一守卫；设了上限时它先于上限命中会给出
-            // 更准确的死因（"无进展" vs "跑太久"）。
-            let watchdog = wait_stalled(
-                progress.clone(),
-                std::time::Duration::from_secs(crate::SUBAGENT_IDLE_TIMEOUT_SECS),
-                crate::IDLE_POLL_INTERVAL,
-            );
-            let wall_clock = wait_wall_clock(timeout);
-            let outcome = tokio::select! {
-                result = run => Ok(result),
-                _ = wall_clock => Err("timeout"),
-                _ = watchdog => Err("stalled"),
-                _ = crate::wait_cancelled(&cancel, parent_cancel.as_deref()) => Err("cancelled"),
-            };
-            let (success, cancelled, detail) = match outcome {
-                Ok(Ok(reply)) => (true, false, crate::truncate_result(&reply)),
-                Ok(Err(error)) if crate::is_turn_cancelled(&error) => {
-                    (false, true, "子任务已随主任务取消".into())
+                Err(error) => {
+                    tracing::error!(task_id = %state.task_id, %error, "subagent task aborted");
+                    report_panic(
+                        &host,
+                        &store,
+                        &state,
+                        started.load(std::sync::atomic::Ordering::Relaxed),
+                        &error.to_string(),
+                    )
+                    .await;
                 }
-                Ok(Err(error)) => (false, false, format!("子任务失败：{error}")),
-                Err("timeout") => (
-                    false,
-                    false,
-                    format!(
-                        "子任务超时（{} 秒）已中止；可以拆小任务或稍后重试。",
-                        timeout.map(|d| d.as_secs()).unwrap_or(0)
-                    ),
-                ),
-                Err("stalled") => (
-                    false,
-                    false,
-                    format!(
-                        "子任务连续 {} 秒没有任何进展（疑似卡在网络请求或工具上）已中止；\
-                         与「超时」不同，这不是「跑得太久」而是「不再往前走了」。",
-                        crate::SUBAGENT_IDLE_TIMEOUT_SECS
-                    ),
-                ),
-                Err(_) => (false, true, "子任务已随主任务取消".into()),
-            };
-
-            // ── 终态：store 销账 + 事件 + 联邦通知 + hook 回灌（恰好一次）──
-            let status = match (success, cancelled) {
-                (true, _) => SubagentStatus::Completed,
-                (_, true) => SubagentStatus::Cancelled,
-                _ => SubagentStatus::Failed,
-            };
-            store.finish(&task_id, status);
-            tracing::info!(
-                task_id = %task_id,
-                success,
-                cancelled,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "subagent finished"
-            );
-            if let Some(peer) = node.as_deref() {
-                host.notify_remote(
-                    peer,
-                    &task_id,
-                    &task,
-                    None,
-                    status,
-                    Some(detail.clone()),
-                );
             }
-            host.emit(echo_protocol::BackendEvent::SubagentCompleted {
-                session_id: session_id.clone(),
-                success,
-            });
-            let payload = json!({
-                "event": "subagent_event",
-                "subagent_id": task_id,
-                "session_id": session_id,
-                "task": crate::subagent_task_field(&task),
-                "success": success,
-                "result": detail,
-                "parent_branch_id": parent_branch_id,
-                "completed_at_ms": now_millis(),
-                "profile": profile,
-                "model": resolved_model,
-            });
-            host.deliver_hook(&session_id, wrap_subagent_event(&payload))
-                .await;
         }
         .instrument(span),
     );
+}
+
+/// panic 兜底需要的标识（原请求整体移进执行体，这份用于补发失败终态）。
+struct PanicState {
+    task_id: String,
+    session_id: String,
+    task: String,
+    parent_branch_id: String,
+    node: Option<String>,
+    profile: Option<String>,
+}
+
+async fn run_execution(
+    host: Arc<dyn SubagentExecutionHost>,
+    store: Arc<SubagentStore>,
+    request: crate::SpawnRequest,
+    started_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let crate::SpawnRequest {
+        task_id,
+        session_id,
+        task,
+        timeout,
+        parent_cancel,
+        parent_branch_id,
+        team_id,
+        node,
+        profile,
+    } = request;
+    let started = std::time::Instant::now();
+    // 起始日志与 span 同字段：卡死的子任务在日志里表现为"有 started
+    // 无 finished"，一眼可判。
+    tracing::info!(
+        task_id = %task_id,
+        session = %session_id,
+        parent_branch_id = %parent_branch_id,
+        node = ?node,
+        profile = ?profile,
+        "subagent started"
+    );
+    // 监听**注册表条目的令牌**（`cancel_all` / 逐项 `finish` 都取消
+    // 它）；与 `parent_cancel` 是同一条传播链（登记时存的就是 parent
+    // 的 child_token），主 turn 取消同样经 parent 链传导到它。
+    let cancel = store
+        .cancel_token_of(&task_id)
+        .unwrap_or_default();
+    // 工具调用上下文：子任务与人/父会话共处同一工作区与 persona，工具
+    // （shell / checklist / workspace / 外部模块）必须拿到同一个会话、人格
+    // 与取消信号——否则 shell 会退化成"管理路径"、checklist 落到 `__global`。
+    let tool_context = echo_defs::tool::ToolContext {
+        session_id: session_id.clone(),
+        branch_id: parent_branch_id.clone(),
+        team_id: team_id.clone(),
+        peer: None,
+        cancel: Some(Arc::new(CancelAdapter(cancel.clone()))),
+    };
+
+    // ── 上下文：提示词 + 工具视图（剥 spawn_subagent，单层委派）──
+    let base = host.base_prompt().await;
+    let mut tools = host.tool_definitions().await;
+    tools.retain(|definition| definition.name != SPAWN_SUBAGENT_TOOL);
+    let registry = host.tool_registry();
+
+    // `node` 指定时子任务工具视图指向远程节点——LLM 仍在本机推理，
+    // 工具定义替换为该 peer 的代理工具描述（`<peer>__<tool>` 已注册
+    // 进注册表，执行经 Invoke 路由）。语义（RFC §5）：远程 subagent 的
+    // 任务文本不感知本机工作区，工具列表即"在远程能做什么"的完整
+    // 能力面。
+    if let Some(peer) = node.as_deref() {
+        let prefix = remote_tool_prefix(peer);
+        let remote_defs: Vec<ToolDefinition> = tools
+            .iter()
+            .filter(|definition| definition.name.starts_with(&prefix))
+            .cloned()
+            .map(|mut definition| {
+                // 剥前缀：模型在远程语境下用本机工具名调用，执行端
+                // （router 的执行端入口）按前缀还原。
+                definition.name =
+                    definition.name.trim_start_matches(&prefix).to_string();
+                definition
+            })
+            .collect();
+        if remote_defs.is_empty() {
+            // fail-closed（2026-10 审查修复）：peer 离线 / 错名时
+            // **不**静默回本机执行（错机操作风险）——立即以 Failed
+            // 终态回报并销账（聚合组同步闭合）。
+            reject(
+                &host,
+                &store,
+                Reject {
+                    task_id: &task_id,
+                    session_id: &session_id,
+                    task: &task,
+                    parent_branch_id: &parent_branch_id,
+                    node: Some(peer),
+                    profile: profile.as_deref(),
+                    reason: format!(
+                        "远程节点「{peer}」无可用代理工具（peer 离线、名称错误或联邦链路未建立）"
+                    ),
+                },
+            )
+            .await;
+            return;
+        }
+        tools = remote_defs;
+    }
+
+    // ── 模型：`profile` 指定时按名解析（fail-closed，不回退主模型）；
+    // 未指定 = 继承本 agent 当前会话的 provider 与模型。──
+    let (provider, resolved_model) = match profile.as_deref() {
+        Some(name) => match host.provider_for(name).await {
+            Ok(provider) => {
+                let model = provider.default_model().to_string();
+                (provider, model)
+            }
+            Err(reason) => {
+                reject(
+                    &host,
+                    &store,
+                    Reject {
+                        task_id: &task_id,
+                        session_id: &session_id,
+                        task: &task,
+                        parent_branch_id: &parent_branch_id,
+                        node: node.as_deref(),
+                        profile: profile.as_deref(),
+                        reason,
+                    },
+                )
+                .await;
+                return;
+            }
+        },
+        None => {
+            let inherited = host.inherit_provider(&session_id).await;
+            (inherited.provider, inherited.model)
+        }
+    };
+    // SubagentStarted 刻意挪到 provider 解析之后：panel 详情头要显示
+    // 「运行 API · 模型」，而模型名只有解析完成才知道。profile 解析失败
+    // 走 reject 路径，不会到这里——panel 看到的运行中条目必然是已受理的。
+    host.emit(echo_protocol::BackendEvent::SubagentStarted {
+        session_id: session_id.clone(),
+        subagent_id: Some(task_id.clone()),
+        task: task.clone(),
+        profile: profile.clone(),
+        model: Some(resolved_model.clone()),
+        team_id: None,
+    });
+    started_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let limits = host.loop_limits().await;
+
+    // 联邦对端观测：远程子任务受理时通知对端（SubagentSpawn），
+    // 对端 Panel 后台任务列表据此可见、可强制取消。
+    if let Some(peer) = node.as_deref() {
+        host.notify_remote(
+            peer,
+            &task_id,
+            &task,
+            timeout.map(|d| d.as_secs()),
+            SubagentStatus::Running,
+            None,
+        );
+    }
+
+    // 推进计数：LLM 每返回一轮、每个工具调用完成各 +1（见
+    // `run_subagent_turn` 的 progress 回调与 `SUBAGENT_IDLE_TIMEOUT_SECS`）。
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let progress_for_turn: crate::ProgressFn = {
+        let counter = progress.clone();
+        std::sync::Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let run = crate::run_subagent_turn(
+        provider,
+        resolved_model.clone(),
+        tools,
+        registry,
+        base,
+        task.clone(),
+        cancel.clone(),
+        limits.max_iterations,
+        limits.max_tokens,
+        limits.tool_timeout,
+        tool_context,
+        node.as_deref(),
+        Some(progress_for_turn),
+    );
+    // 看门狗：连续 `SUBAGENT_IDLE_TIMEOUT_SECS` 无推进即中止。**总是**挂着
+    // ——不设墙钟上限时它是唯一守卫；设了上限时它先于上限命中会给出
+    // 更准确的死因（"无进展" vs "跑太久"）。
+    let watchdog = wait_stalled(
+        progress.clone(),
+        std::time::Duration::from_secs(crate::SUBAGENT_IDLE_TIMEOUT_SECS),
+        crate::IDLE_POLL_INTERVAL,
+    );
+    let wall_clock = wait_wall_clock(timeout);
+    let outcome = tokio::select! {
+        result = run => Ok(result),
+        _ = wall_clock => Err("timeout"),
+        _ = watchdog => Err("stalled"),
+        _ = crate::wait_cancelled(&cancel, parent_cancel.as_deref()) => Err("cancelled"),
+    };
+    let (success, cancelled, detail) = match outcome {
+        Ok(Ok(reply)) => (true, false, crate::truncate_result(&reply)),
+        Ok(Err(error)) if crate::is_turn_cancelled(&error) => {
+            (false, true, "子任务已取消".into())
+        }
+        Ok(Err(error)) => (false, false, format!("子任务失败：{error}")),
+        Err("timeout") => (
+            false,
+            false,
+            format!(
+                "子任务超时（{} 秒）已中止；可以拆小任务或稍后重试。",
+                timeout.map(|d| d.as_secs()).unwrap_or(0)
+            ),
+        ),
+        Err("stalled") => (
+            false,
+            false,
+            format!(
+                "子任务连续 {} 秒没有任何进展（疑似卡在网络请求或工具上）已中止；\
+                 与「超时」不同，这不是「跑得太久」而是「不再往前走了」。",
+                crate::SUBAGENT_IDLE_TIMEOUT_SECS
+            ),
+        ),
+        Err(_) => (false, true, "子任务已取消".into()),
+    };
+
+    // ── 终态：store 销账 + 事件 + 联邦通知 + hook 回灌（恰好一次）──
+    let status = match (success, cancelled) {
+        (true, _) => SubagentStatus::Completed,
+        (_, true) => SubagentStatus::Cancelled,
+        _ => SubagentStatus::Failed,
+    };
+    store.finish(&task_id, status);
+    tracing::info!(
+        task_id = %task_id,
+        success,
+        cancelled,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "subagent finished"
+    );
+    if let Some(peer) = node.as_deref() {
+        host.notify_remote(
+            peer,
+            &task_id,
+            &task,
+            None,
+            status,
+            Some(detail.clone()),
+        );
+    }
+    host.emit(echo_protocol::BackendEvent::SubagentCompleted {
+        session_id: session_id.clone(),
+        subagent_id: Some(task_id.clone()),
+        success,
+        team_id: None,
+    });
+    let payload = json!({
+        "event": "subagent_event",
+        "subagent_id": task_id,
+        "session_id": session_id,
+        "task": crate::subagent_task_field(&task),
+        "success": success,
+        "result": detail,
+        "parent_branch_id": parent_branch_id,
+        "completed_at_ms": now_millis(),
+        "profile": profile,
+        "model": resolved_model,
+    });
+    host.deliver_hook(&session_id, wrap_subagent_event(&payload))
+        .await;
+}
+
+/// 子任务 panic / 被 abort 的收尾：补发失败终态（未发过 Started 时一并补），
+/// 让父 agent 收到 hook、面板不留下永久"运行中"。
+async fn report_panic(
+    host: &Arc<dyn SubagentExecutionHost>,
+    store: &Arc<SubagentStore>,
+    state: &PanicState,
+    started: bool,
+    reason: &str,
+) {
+    if !store.finish_if_running(&state.task_id, SubagentStatus::Failed) {
+        return;
+    }
+    let detail = format!("子任务内部错误已中止：{reason}");
+    if !started {
+        host.emit(echo_protocol::BackendEvent::SubagentStarted {
+            session_id: state.session_id.clone(),
+            subagent_id: Some(state.task_id.clone()),
+            task: state.task.clone(),
+            profile: state.profile.clone(),
+            model: None,
+            team_id: None,
+        });
+    }
+    if let Some(peer) = state.node.as_deref() {
+        host.notify_remote(
+            peer,
+            &state.task_id,
+            &state.task,
+            None,
+            SubagentStatus::Failed,
+            Some(detail.clone()),
+        );
+    }
+    host.emit(echo_protocol::BackendEvent::SubagentCompleted {
+        session_id: state.session_id.clone(),
+        subagent_id: Some(state.task_id.clone()),
+        success: false,
+        team_id: None,
+    });
+    let payload = json!({
+        "event": "subagent_event",
+        "subagent_id": state.task_id,
+        "session_id": state.session_id,
+        "task": crate::subagent_task_field(&state.task),
+        "success": false,
+        "result": detail,
+        "parent_branch_id": state.parent_branch_id,
+        "completed_at_ms": now_millis(),
+        "profile": state.profile,
+    });
+    host.deliver_hook(&state.session_id, wrap_subagent_event(&payload))
+        .await;
 }
 
 /// 受理前的拒绝（peer 离线 / profile 解析失败）：与正常终态走**同一套**
@@ -397,6 +582,7 @@ struct Reject<'a> {
     task: &'a str,
     parent_branch_id: &'a str,
     node: Option<&'a str>,
+    profile: Option<&'a str>,
     reason: String,
 }
 
@@ -411,6 +597,7 @@ async fn reject(
         task,
         parent_branch_id,
         node,
+        profile,
         reason,
     } = reject;
     tracing::warn!(
@@ -420,6 +607,16 @@ async fn reject(
         "subagent rejected before start"
     );
     store.finish(task_id, SubagentStatus::Failed);
+    // 拒绝路径此前只发 Completed：UI 从未见过 Started，任务条目不出现。
+    // 补一条 Started（无模型可用），让「失败的任务」在面板上可见。
+    host.emit(echo_protocol::BackendEvent::SubagentStarted {
+        session_id: session_id.to_string(),
+        subagent_id: Some(task_id.to_string()),
+        task: task.to_string(),
+        profile: profile.map(str::to_string),
+        model: None,
+        team_id: None,
+    });
     if let Some(peer) = node {
         host.notify_remote(
             peer,
@@ -432,7 +629,9 @@ async fn reject(
     }
     host.emit(echo_protocol::BackendEvent::SubagentCompleted {
         session_id: session_id.to_string(),
+        subagent_id: Some(task_id.to_string()),
         success: false,
+        team_id: None,
     });
     let payload = json!({
         "event": "subagent_event",
@@ -443,6 +642,7 @@ async fn reject(
         "result": format!("子任务受理失败：{reason}"),
         "parent_branch_id": parent_branch_id,
         "completed_at_ms": now_millis(),
+        "profile": profile,
     });
     host.deliver_hook(session_id, wrap_subagent_event(&payload))
         .await;
