@@ -2,6 +2,8 @@
 package: echo-agent.subagent
 name: subagent-delegation
 description: 子任务委派与并行化 — 开工前先扫可委派块（预计 >30 步的探查必须至少委派 1 个子代理；≥90 步强制）；含 task 尺寸与超时预算、失败停止条件（同一 task 同 profile 最多 2 次）、同轮打包手法与发车自检清单 (常驻)
+metadata:
+  always: true
 keywords: [subagent, 子任务, 委派, delegate, spawn_subagent, 并行, 提速, 加速, 失败重试, timeout, node, profile]
 ---
 
@@ -75,8 +77,10 @@ task 必须自含全部背景。按模板写：
   落盘并回路径。
 - 单层委派：子 agent 没有 `spawn_subagent`，不能再向下拆分；所以**切分在你
   这一层做完**。
-- 超时：默认 600s（可传 30–3600s）。预计更久（大规模构建/长验证/远程装环境）
-  显式传 `timeout_secs`；预计 >8 分钟又必须一次做完时，宁可按范围再切一刀。
+- 超时：默认 600s（可传 30–86400s，**传 0 = 不设墙钟上限**，仍有「连续 30 分钟
+  无进展」看门狗兜底）。预计更久（大规模构建/长验证/远程装环境）显式传
+  `timeout_secs`；预计 >8 分钟又必须一次做完时，宁可按范围再切一刀。
+- 并发上限：同一时刻最多 8 个运行中的子任务，超限会被拒绝；批量委派要分批。
 
 模型与节点（细则见 `model-profiles` 技能）：
 
