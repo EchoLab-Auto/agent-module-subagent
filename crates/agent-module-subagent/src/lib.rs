@@ -503,15 +503,34 @@ impl SpawnSubagentTool {
         // 墙钟上限：未指定 → 用配置注入的默认；显式 0 → 不设上限（None）。
         // 显式正值按 [30s, 24h] 夹紧——上限放宽到一天是为了让"确实要跑很久"
         // 的任务有合法表达，同时仍然挡掉手滑写出的天文数字。
-        let requested_secs = arguments
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(self.default_timeout_secs);
-        let timeout = (requested_secs > 0).then(|| {
-            std::time::Duration::from_secs(
-                requested_secs.clamp(MIN_SUBAGENT_TIMEOUT_SECS, MAX_SUBAGENT_TIMEOUT_SECS),
-            )
-        });
+        //
+        // 非整数（负数 / 字符串 / 小数）**不要**静默当"未提供"落到默认值：
+        // 模型写 `-1` 或 `"0"` 时收到的是默认 600 秒，却以为已经表达了自己
+        // 的意思。给一条纠正性错误，让它在同一 turn 里改对。
+        let timeout = match arguments.get("timeout_secs") {
+            None | Some(Value::Null) => (self.default_timeout_secs > 0).then(|| {
+                std::time::Duration::from_secs(
+                    self.default_timeout_secs
+                        .clamp(MIN_SUBAGENT_TIMEOUT_SECS, MAX_SUBAGENT_TIMEOUT_SECS),
+                )
+            }),
+            Some(value) => match value.as_i64() {
+                Some(0) => None,
+                Some(secs) if secs > 0 => Some(std::time::Duration::from_secs(
+                    (secs as u64).clamp(MIN_SUBAGENT_TIMEOUT_SECS, MAX_SUBAGENT_TIMEOUT_SECS),
+                )),
+                Some(secs) => {
+                    return Err(format!(
+                        "spawn_subagent: `timeout_secs` 不能为负数（收到 {secs}）。要取消墙钟上限请传 0；正整数按 [30, 86400] 秒夹紧。"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "spawn_subagent: `timeout_secs` 必须是整数秒（0 = 不设墙钟上限），收到: {value}"
+                    ))
+                }
+            },
+        };
         if self.store.running_count() >= MAX_CONCURRENT_SUBAGENTS {
             return Err(format!(
                 "spawn_subagent: 同时运行的子任务已达上限（{}）。请等待已有子任务回报后再委派，或把任务合并为一个子任务。",
@@ -731,14 +750,14 @@ pub async fn run_subagent_turn(
 ///
 /// 工具清单已剥离 `spawn_subagent`，但注册表里它仍在、远程语境下名字还可能
 /// 带 `<peer>__` 前缀——两处都要拦。
-fn is_nested_delegation(call_name: &str, remote_peer: Option<&str>) -> bool {
-    let bare = match remote_peer {
-        Some(peer) => call_name
-            .strip_prefix(&remote_tool_prefix(peer))
-            .unwrap_or(call_name),
-        None => call_name,
-    };
-    bare == SPAWN_SUBAGENT_TOOL
+///
+/// 不依赖 `remote_peer`：无论这次子任务是不是远程委派，任何以 `__spawn_subagent`
+/// 结尾的名字都可能是 `<peer>__spawn_subagent` 变体，一律拒绝。
+pub(crate) fn is_nested_delegation(call_name: &str, _remote_peer: Option<&str>) -> bool {
+    call_name == SPAWN_SUBAGENT_TOOL
+        || call_name
+            .rsplit_once("__")
+            .is_some_and(|(_, bare)| bare == SPAWN_SUBAGENT_TOOL)
 }
 
 /// 子任务内一次工具调用的结果（取消要中止整个子任务，与失败文本区分开）。
@@ -1323,8 +1342,38 @@ mod regression_tests {
     fn nested_delegation_is_blocked_with_or_without_remote_prefix() {
         assert!(is_nested_delegation("spawn_subagent", None));
         assert!(is_nested_delegation("gpu-a__spawn_subagent", Some("gpu-a")));
+        assert!(is_nested_delegation("gpu-a__spawn_subagent", None));
         assert!(is_nested_delegation("spawn_subagent", Some("gpu-a")));
         assert!(!is_nested_delegation("bash", Some("gpu-a")));
+        assert!(!is_nested_delegation("gpu-a__bash", None));
+    }
+
+    /// 非法 `timeout_secs` 要给纠正性错误，而不是静默落到默认值。
+    #[test]
+    fn invalid_timeout_secs_is_rejected_instead_of_defaulted() {
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        let timeouts2 = timeouts.clone();
+        let store = SubagentStore::new();
+        let tool = SpawnSubagentTool::new(
+            store,
+            Arc::new(move |req: SpawnRequest| {
+                timeouts2.lock().unwrap().push(req.timeout);
+            }),
+        );
+        for args in [
+            json!({"task": "neg", "timeout_secs": -1}),
+            json!({"task": "str", "timeout_secs": "0"}),
+            json!({"task": "float", "timeout_secs": 1.5}),
+        ] {
+            let error = tool
+                .spawn(&args, "s", None, "b", None)
+                .expect_err("非法 timeout_secs 应被拒绝");
+            assert!(error.contains("timeout_secs"), "{error}");
+        }
+        assert!(
+            timeouts.lock().unwrap().is_empty(),
+            "被拒绝的调用不该注册/启动子任务"
+        );
     }
 
     #[test]
