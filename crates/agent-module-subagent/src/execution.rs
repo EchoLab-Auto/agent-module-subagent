@@ -35,7 +35,7 @@ use echo_defs::tool::ToolDefinition;
 use echo_tool::ToolRegistry;
 use serde_json::json;
 
-use crate::{wrap_subagent_event, SubagentStatus, SubagentStore, SPAWN_SUBAGENT_TOOL};
+use crate::{wrap_subagent_event, SubagentStatus, SubagentStore};
 
 /// 宿主解析出的循环 / 工具限制。
 pub struct LoopLimits {
@@ -301,7 +301,7 @@ async fn run_execution(
     // ── 上下文：提示词 + 工具视图（剥 spawn_subagent，单层委派）──
     let base = host.base_prompt().await;
     let mut tools = host.tool_definitions().await;
-    tools.retain(|definition| definition.name != SPAWN_SUBAGENT_TOOL);
+    tools.retain(|definition| !crate::is_nested_delegation(&definition.name, None));
     let registry = host.tool_registry();
 
     // `node` 指定时子任务工具视图指向远程节点——LLM 仍在本机推理，
