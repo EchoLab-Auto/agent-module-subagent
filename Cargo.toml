@@ -10,15 +10,15 @@ license = "MIT"
 repository = "https://github.com/EchoLab-Auto/agent-module-subagent"
 
 [workspace.dependencies]
-# Core 基础 crate；与 Core 保持同一 main 版本，避免跨版本 trait 不兼容。
-echo-defs = { git = "https://github.com/EchoLab-Auto/EchoAgentCore", branch = "main" }
-echo-tool = { package = "agent-module-tools", git = "https://github.com/EchoLab-Auto/EchoAgentCore", branch = "main" }
-echo-federation = { package = "agent-module-federation", git = "https://github.com/EchoLab-Auto/EchoAgentCore", branch = "main" }
-echo-protocol = { git = "https://github.com/EchoLab-Auto/EchoAgentCore", branch = "main" }
+# Core 基础 crate；与 Core 保持同一基础版本，避免跨版本 trait 不兼容。
+echo-defs = { git = "https://github.com/EchoLab-Auto/EchoAgentCore", rev = "fff92106e01b7864d01fcb72e9db8c5c7e243b59" }
+echo-tool = { package = "agent-module-tools", git = "https://github.com/EchoLab-Auto/EchoAgentCore", rev = "fff92106e01b7864d01fcb72e9db8c5c7e243b59" }
+echo-federation = { package = "agent-module-federation", git = "https://github.com/EchoLab-Auto/EchoAgentCore", rev = "fff92106e01b7864d01fcb72e9db8c5c7e243b59" }
+echo-protocol = { git = "https://github.com/EchoLab-Auto/EchoAgentCore", rev = "fff92106e01b7864d01fcb72e9db8c5c7e243b59" }
 # 框架仓（模块 trait / 挂载上下文）。tag 必须与 EchoAgentCore 根 Cargo.toml
 # 一致，否则同一进程里会出现两份 `Box<dyn Module>`。
-echo-module = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.1" }
-echo-context = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.1" }
+echo-module = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.22.0" }
+echo-context = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.22.0" }
 
 anyhow = "1"
 async-trait = "0.1"
